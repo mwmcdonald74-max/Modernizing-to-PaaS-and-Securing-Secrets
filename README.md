@@ -33,7 +33,7 @@
 
 ## Architectural Topology Diagram
 
-![Control Plane and Data Plane Traffic Paths](./docs/images/lab03-architecture-topology.png)
+![Control Plane and Data Plane Traffic Paths](image.jpeg)
 
 > **Note:** Save the generated topology diagram image to `./docs/images/lab03-architecture-topology.png` in your repository so GitHub renders the diagram inline.
 
