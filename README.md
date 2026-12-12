@@ -104,7 +104,7 @@ Verify all baseline requirements before executing the deployment steps:
 
 | Resource | Naming Pattern | Scope / Constraints |
 | :--- | :--- | :--- |
-| **Resource Group (Lab 03)** | `rg-lab03-[yourname]` | Subscription-scoped (e.g., `rg-lab03-jcharles`) |
+| **Resource Group (Lab 03)** | `rg-lab03-[yourname]` | Subscription-scoped (e.g., `rg-lab03-McD') |
 | **Logical SQL Server** | `sql-server-[yourname]` | **Globally unique**, lowercase alphanumeric and hyphens only |
 | **SQL Database** | `sqldb-app` | Exact name required; cannot be renamed after creation |
 | **Azure Key Vault** | `kv-lab03-[yourname]` | **Globally unique**, 3–24 alphanumeric characters and hyphens |
