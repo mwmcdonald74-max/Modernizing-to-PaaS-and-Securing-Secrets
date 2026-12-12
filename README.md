@@ -1,4 +1,4 @@
-# Lab 03: Modernizing to PaaS & Securing Secrets
+# Modernizing to PaaS & Securing Secrets
 
 - **Estimated Time:** 60 Minutes
 - **Target Cloud Platform:** Microsoft Azure (`East US`)
