@@ -1,391 +1,1046 @@
-# Modernizing to PaaS & Securing Secrets
-
-- **Estimated Time:** 60 Minutes
-- **Target Cloud Platform:** Microsoft Azure (`East US`)
 
 ---
-
-## Table of Contents
-
-- [Architectural Topology Diagram](#architectural-topology-diagram)
-- [1. Overview & Business/Technical Goal](#1-overview--businesstechnical-goal)
-- [2. Skills Developed](#2-skills-developed)
-- [3. Architecture Decision Records (ADRs)](#3-architecture-decision-records-adrs)
-  - [ADR-001: IaaS Database VM Refactor to Azure SQL Database (Basic DTU Tier)](#adr-001-iaas-database-vm-refactor-to-azure-sql-database-basic-dtu-tier)
-  - [ADR-002: Externalize Database Credentials to Azure Key Vault with Azure RBAC](#adr-002-externalize-database-credentials-to-azure-key-vault-with-azure-rbac)
-  - [ADR-003: Passwordless Service Authentication via System-Assigned Managed Identity](#adr-003-passwordless-service-authentication-via-system-assigned-managed-identity)
-  - [ADR-004: Lab-Scoped Public Endpoints & Locally-Redundant Storage (LRS)](#adr-004-lab-scoped-public-endpoints--locally-redundant-storage-lrs)
-- [4. Prerequisites & Environment Baseline](#4-prerequisites--environment-baseline)
-- [5. Step-by-Step Lab Execution (Azure Portal GUI SOP)](#5-step-by-step-lab-execution-azure-portal-gui-sop)
-  - [Phase 1: Decommission the Legacy Database VM (`vm-db-01`)](#phase-1-decommission-the-legacy-database-vm-vm-db-01)
-  - [Phase 2: Deploy Azure SQL Database (`sqldb-app`)](#phase-2-deploy-azure-sql-database-sqldb-app)
-  - [Phase 3: Deploy Azure Key Vault (`kv-lab03-[yourname]`) & Assign Admin RBAC](#phase-3-deploy-azure-key-vault-kv-lab03-yourname--assign-admin-rbac)
-  - [Phase 4: Store the SQL Administrator Password Secret](#phase-4-store-the-sql-administrator-password-secret)
-  - [Phase 5: Enable System-Assigned Managed Identity & Grant Least-Privilege RBAC](#phase-5-enable-system-assigned-managed-identity--grant-least-privilege-rbac)
-  - [Phase 6: Validate Database Health with Azure Monitor](#phase-6-validate-database-health-with-azure-monitor)
-- [6. Troubleshooting Matrix](#6-troubleshooting-matrix)
-- [7. Verification & Validation](#7-verification--validation)
-- [8. Lab vs. Production Delta](#8-lab-vs-production-delta)
-- [9. Lessons Learned](#9-lessons-learned)
-- [10. Teardown & Cost Control](#10-teardown--cost-control)
-
----
-
-## Architectural Topology Diagram
 
 ![Control Plane and Data Plane Traffic Paths](image.jpeg)
 
----
+## Architecture and traffic flow
 
-## 1. Overview & Business/Technical Goal
+> **Target runtime flow:** The sequence below describes the intended application architecture. This SOP configures and validates identity, RBAC, secret availability, and database resource health. It does not modify the web application, build a connection string, or establish an application-to-database session.
 
-This deployment refactors a legacy two-tier IaaS architecture by decommissioning the self-managed database virtual machine (`vm-db-01`) and migrating to **Azure SQL Database** (PaaS) to eliminate operating system patching, manual backup maintenance, and idle compute spend. To eliminate hardcoded credentials on the web tier (`vm-web-01`), the SQL administrator password (`SqlAdminPassword`) is externalized to **Azure Key Vault** and retrieved at runtime using a **System-Assigned Managed Identity** authorized via **Azure Role-Based Access Control (RBAC)**.
+1. `vm-web-01` authenticates to Microsoft Entra ID through its system-assigned managed identity.
+2. The VM requests `SqlAdminPassword` from `kv-lab03-<yourname>`.
+3. Key Vault checks the VM identity's **Key Vault Secrets User** role assignment.
+4. Key Vault returns the current secret value over TLS.
+5. The workload uses the SQL login, retrieved password, logical server name, and database name to connect to `sqldb-app`.
+6. The target design keeps the password out of the application source and the repository. Secure in-memory handling by the application is a production implementation requirement and is not configured by this SOP.
 
----
+## Objective
 
-## 2. Skills Developed
+Migrate a self-managed database VM to Azure SQL Database, secure the SQL administrator password in Azure Key Vault, and authorize a web VM through a system-assigned managed identity.
 
-- **Cloud Architecture Refactoring (IaaS-to-PaaS Migration):** Execute a "lift-and-modernize" cutover by decommissioning stateful VM compute, OS managed disks, and network interfaces (`vm-db-01`) while provisioning a managed **Azure SQL Database** (`sqldb-app`).
-- **Zero-Trust Secret Management:** Externalize sensitive database credentials into **Azure Key Vault** (`kv-lab03-[yourname]`), removing plaintext passwords from application source code, local configuration files, and version control.
-- **Passwordless Workload Identity & Least-Privilege RBAC:** Enable a **System-Assigned Managed Identity** in Microsoft Entra ID on `vm-web-01` and enforce separation of duties using built-in Azure RBAC roles (`Key Vault Administrator` for operator provisioning vs. `Key Vault Secrets User` for read-only VM runtime access).
-- **Cloud FinOps & SKU Governance:** Prevent unintended Hyperscale or Serverless vCore charges by dismissing promotional portal offers, configuring the **DTU-based Basic (5 DTUs)** tier with **Locally-Redundant Storage (LRS)** backups, and disabling non-essential paid add-ons.
-- **Cloud Observability & Telemetry Validation:** Verify PaaS service availability and baseline resource utilization using **Azure Monitor Metrics** (`DTU percentage`, `Max` aggregation).
+By the end of this SOP, you will have:
 
----
+- Removed `vm-db-01`, its OS disk, and its network interface.
+- Preserved `vm-web-01` and enabled its system-assigned managed identity.
+- Deployed the `sqldb-app` Azure SQL Database.
+- Deployed `kv-lab03-<yourname>` with Azure RBAC enabled.
+- Stored the SQL administrator password as `SqlAdminPassword`.
+- Assigned the VM identity the **Key Vault Secrets User** role.
+- Confirmed database health through Azure Monitor metrics.
+- Documented safe rollback and teardown paths.
 
-## 3. Architecture Decision Records (ADRs)
+## Scope
 
-### ADR-001: IaaS Database VM Refactor to Azure SQL Database (Basic DTU Tier)
+### In scope
 
-- **Context:** Running SQL Server on a dedicated IaaS VM (`vm-db-01`) incurs ongoing compute, managed disk, and static IP costs while requiring manual OS patching, database engine upgrades, and backup orchestration. Conversely, the Azure Portal defaults new SQL Database deployments to high-cost `Production` (Hyperscale, ~$320+/month) or promotional `Free Offer` (General Purpose Serverless vCore) tiers.
-- **Decision:** Decommission `vm-db-01` and deploy **Azure SQL Database** (`sqldb-app`) inside logical server `sql-server-[yourname]` using the **Development** workload preset and **DTU-based Basic tier (5 DTUs)** at ~$4.99/month.
-- **Trade-offs / Consequences:**
-  - *Pros:* Offloads OS maintenance, automated backups, and high-availability patching to the Azure platform while maintaining predictable, capped monthly spend.
-  - *Cons:* The Basic tier caps compute/memory/I/O at 5 DTUs and lacks zone redundancy, making it unsuitable for production OLTP workloads.
+- Azure portal deployment and configuration.
+- Decommissioning the Lab 02 database VM.
+- Azure SQL Database, logical SQL server, Azure Key Vault, managed identity, RBAC, and Azure Monitor.
+- Validation, troubleshooting, rollback, and cleanup.
 
-### ADR-002: Externalize Database Credentials to Azure Key Vault with Azure RBAC
+### Out of scope
 
-- **Context:** Storing the SQL administrator password (`sqladmin`) in application code or local VM environment files creates credential sprawl and risks accidental exposure in source control. Azure Key Vault supports two authorization models: legacy **Vault Access Policies** (vault-scoped) and **Azure RBAC** (centralized Entra ID control plane).
-- **Decision:** Deploy **Azure Key Vault** (`kv-lab03-[yourname]`, `Standard` tier) configured with the **Azure RBAC** permission model and **Purge Protection disabled**, storing the database credential as secret `SqlAdminPassword`.
-- **Trade-offs / Consequences:**
-  - *Pros:* Standardizes access governance across Azure services, enforces granular least-privilege RBAC (`Key Vault Secrets User` vs. `Key Vault Administrator`), and allows immediate resource cleanup after lab teardown because Purge Protection is disabled.
-  - *Cons:* By default, RBAC-enabled Key Vaults grant zero data-plane permissions—even to the creator—requiring an explicit operator role assignment (`Key Vault Administrator`) and a 1–2 minute propagation wait before secrets can be created.
+- Migrating production data or schemas.
+- Updating application source code to consume the secret.
+- Establishing and validating an application-to-database SQL session.
+- Configuring a production private endpoint or private DNS zone.
+- Entra-only database authentication.
+- Building a CI/CD pipeline or deploying Terraform/Bicep.
 
-### ADR-003: Passwordless Service Authentication via System-Assigned Managed Identity
+> **Important:** In a real migration, back up and inventory the source, deploy and validate the target, migrate and validate the data, complete an approved cutover, and decommission the source last. This course lab deletes `vm-db-01` first as a simulation and therefore does not provide a guaranteed rollback after the source disk is deleted.
 
-- **Context:** To retrieve `SqlAdminPassword` from Key Vault at runtime, `vm-web-01` must authenticate to Microsoft Entra ID. Using an Entra ID App Registration (Service Principal) with a client secret or certificate reintroduces static credentials that require rotation.
-- **Decision:** Enable a **System-Assigned Managed Identity** directly on `vm-web-01` and grant its Entra ID Object (Principal) ID the `Key Vault Secrets User` role on `kv-lab03-[yourname]`.
-- **Trade-offs / Consequences:**
-  - *Pros:* Eliminates bootstrap secrets on `vm-web-01`; Azure automatically manages credential rotation via the Instance Metadata Service (IMDS) and ties the identity lifecycle directly to the VM.
-  - *Cons:* Because the identity is bound to a single VM instance, permissions cannot be shared across multiple compute hosts without switching to a User-Assigned Managed Identity.
+## Architectural decision record
 
-### ADR-004: Lab-Scoped Public Endpoints & Locally-Redundant Storage (LRS)
+| Decision | Choice | Why | Trade-off |
 
-- **Context:** Enterprise database and secret stores typically isolate traffic inside a Virtual Network using Azure Private Endpoints and replicate backups across availability zones (`ZRS`) or paired regions (`GRS`). However, Private Endpoints require Private DNS Zones, dedicated subnets, and bastion/VPN jump hosts for operator access.
-- **Decision:** Configure both `sql-server-[yourname]` and `kv-lab03-[yourname]` with **Public Endpoints** (enforcing **TLS 1.2**, SQL firewall rules for **Azure Services** and the **Operator Client IP**, and RBAC authorization on Key Vault) and set SQL backup storage redundancy to **LRS**.
-- **Trade-offs / Consequences:**
-  - *Pros:* Enables immediate connectivity from both `vm-web-01` (over the Azure backbone) and the operator workstation without VNet peering, Private DNS overhead, or cross-AZ/cross-region storage charges.
-  - *Cons:* Exposes public DNS endpoints (`*.database.windows.net` and `*.vault.azure.net`) protected by firewall rules and Entra ID RBAC rather than strict network-level perimeter isolation, and limits backup durability to a single datacenter.
+|---|---|---|---|
 
----
+| Database hosting | Azure SQL Database | Removes OS patching, database engine installation, and VM lifecycle management from the lab | Less host-level control than SQL Server on a VM |
 
-## 4. Prerequisites & Environment Baseline
+| Purchasing model | Basic DTU tier when available | Small fixed allocation suitable for a low-traffic lab | Not sized for production throughput or resilience requirements |
 
-Verify all baseline requirements before executing the deployment steps:
+| Secret storage | Azure Key Vault Standard | Centralizes the password and separates it from application code | Adds an external dependency and RBAC propagation delay |
 
-1. **Active Azure Subscription:** Access to [https://portal.azure.com](https://portal.azure.com) with permissions to create Resource Groups, Azure SQL resources, Key Vaults, and RBAC role assignments (`<TODO: Specify Azure Subscription ID and Entra Tenant ID>`).
-2. **Naming Token (`[yourname]`):** A globally unique lowercase alphanumeric identifier used across resource names (`<TODO: Specify yourname token used for resource naming>`).
-3. **Completed Lab 02 Baseline:**
-   - Resource group `rg-lab02-[yourname]` exists.
-   - Web tier virtual machine `vm-web-01` is in the **Running** state (`<TODO: Specify vm-web-01 OS distribution, SKU, and installed application/CLI runtime stack>`).
-   - Legacy database virtual machine `vm-db-01` is present in `rg-lab02-[yourname]` and ready for decommissioning.
+| Workload identity | System-assigned managed identity | Azure manages the identity credential; deleting the VM removes the identity | Identity cannot be shared with another resource |
 
-### Naming Convention Reference
+| Data-plane authorization | Azure RBAC | Central permission model with auditable role assignments | Changes may take several minutes to propagate |
 
-| Resource | Naming Pattern | Scope / Constraints |
-| :--- | :--- | :--- |
-| **Resource Group (Lab 03)** | `rg-lab03-[yourname]` | Subscription-scoped (e.g., `rg-lab03-McD') |
-| **Logical SQL Server** | `sql-server-[yourname]` | **Globally unique**, lowercase alphanumeric and hyphens only |
-| **SQL Database** | `sqldb-app` | Exact name required; cannot be renamed after creation |
-| **Azure Key Vault** | `kv-lab03-[yourname]` | **Globally unique**, 3–24 alphanumeric characters and hyphens |
-| **Azure Region** | `East US` | Preferred region (use closest US region if restricted) |
+| VM role | Key Vault Secrets User | Grants secret-value read access without secret-management rights | The application still needs secure runtime handling of the returned value |
 
----
+| Operator role | Key Vault Administrator | Allows the lab operator to create and inspect secret metadata | Too broad for routine production operations; use narrower operational roles there |
 
-## 5. Step-by-Step Lab Execution (Azure Portal GUI SOP)
+| Key Vault networking | Public access from all networks for the lab | Minimizes lab networking dependencies | Expands network reachability; authorization still applies, but production should restrict the network path |
 
-### Phase 1: Decommission the Legacy Database VM (`vm-db-01`)
+| SQL networking | Public endpoint for the lab | Enables simple access from the VM and operator workstation | Production should use private connectivity and narrowly scoped firewall rules |
 
-Retire the self-managed database server from Lab 02 to eliminate ongoing compute, managed disk, and IP charges.
+| Backup redundancy | LRS | Lowest-complexity lab option | Does not provide zone or regional backup resilience |
 
-1. Open the [Azure Portal](https://portal.azure.com) and navigate to **Resource groups** → **`rg-lab02-[yourname]`**.
-2. Identify the three resources belonging to the legacy database tier:
-   - Virtual Machine: `vm-db-01`
-   - OS Managed Disk: `vm-db-01_OsDisk_...`
-   - Network Interface: `vm-db-01-nic` (or `vm-db-01VMNic`)
-3. Select the checkboxes next to **only** those three resources.
-   > **CRITICAL:** Do **not** select `vm-web-01`, its disk/NIC, or the `rg-lab02-[yourname]` resource group. Verify resource ownership on each resource's **Overview** blade if unsure.
-4. Click **Delete** in the top command bar, type `delete` in the confirmation prompt, and click **Delete**.
-5. **Verification:** Refresh `rg-lab02-[yourname]` and confirm `vm-db-01`, its OS disk, and its NIC are removed while `vm-web-01` remains **Running**.
+| Defender for SQL | Not enabled in the lab | Avoids adding a paid security plan to a temporary sandbox | Removes threat detection and vulnerability-management features expected in production |
 
----
+## Security boundaries and blast radius
 
-### Phase 2: Deploy Azure SQL Database (`sqldb-app`)
+- The logical SQL server controls SQL authentication and firewall scope for `sqldb-app`.
+- The Key Vault is the secret boundary. Anyone with suitable data-plane access may be able to retrieve stored secret values.
+- The VM receives only the **Key Vault Secrets User** role at the vault scope.
+- `rg-lab03-<yourname>` is the teardown boundary for the SQL and Key Vault resources.
+- `vm-web-01` remains in `rg-lab02-<yourname>`, so deleting the Lab 03 resource group does not remove the web VM.
+- Public network reachability is a sandbox shortcut, not a production design.
 
-Provision the logical SQL Server container and the Basic DTU-tier managed database in a dedicated Lab 03 resource group.
+## Naming convention
 
-1. In the top Azure Portal search bar, search for **`SQL databases`** and select **SQL databases** (do **not** select *SQL servers*).
-2. Click the dropdown arrow on **+ Create** and select **SQL database** (standard option, not *Free offer*).
-3. **Dismiss Promotional Banner:** On the **Basics** tab, if a green banner displays *"Free offer applied! You get 100,000 vCore seconds, 32GB of data..."*, click **Remove offer** (or **Advanced configuration**) and wait for the page to reload until the banner is completely gone.
-4. Configure the **Basics** tab:
-   - **Subscription:** Default lab subscription
-   - **Resource group:** Click **Create new** → enter `rg-lab03-[yourname]` → click **OK**
-   - **Database name:** Clear any auto-generated string and enter `sqldb-app`
-   - **Server:** Click **Create new** below the dropdown and configure the right-hand blade:
-     - **Server name:** `sql-server-[yourname]` (all lowercase; resolves to `sql-server-[yourname].database.windows.net`)
-     - **Location:** `(US) East US` (or closest available US region)
-     - **Authentication method:** Select **Use SQL authentication**
-     - **Server admin login:** `sqladmin`
-     - **Password / Confirm password:** Enter and record a strong password (minimum 8 characters with uppercase, lowercase, number, and special character, e.g., `Lab03@Secure!`)
-     - Click **OK**
-   - **Want to use SQL elastic pool?:** `No`
-   - **Workload environment:** Select **Development** (prevents defaulting to the $320+/month Hyperscale tier)
-   - **Compute + storage:** Click **Configure database**:
-     - **Service tier / Purchasing model:** Select **DTU-based** → **Basic** (5 DTUs, ~$4.99/month)
-     - Click **Apply**
-   - **Behavior when free offer limit reached (if visible):** `Auto-pause the database until next month`
-   - **Backup storage redundancy:** Select **Locally-redundant backup storage (LRS)**
-5. Configure the **Networking** tab:
-   - **Connectivity method:** Select **Public endpoint**
-   - **Allow Azure services and resources to access this server:** `Yes`
-   - **Add current client IP address:** `Yes`
-   - **Connection policy:** `Default`
-   - **Minimum TLS version:** `TLS 1.2`
-6. Configure the **Security** tab:
-   - **Enable Microsoft Defender for SQL:** Select **Not now** (avoids $15/server/month charge)
-7. Configure the **Additional settings** tab:
-   - **Use existing data:** `None`
-   - **Collation:** `SQL_Latin1_General_CP1_CI_AS` (default)
-   - **Maintenance window:** `System default (5pm to 8am)`
-8. Click **Review + create**, verify the tier displays **Basic**, and click **Create** (deployment takes ~2–3 minutes).
-9. **Verification:** Click **Go to resource** and confirm `sqldb-app` reports **Status: Online** under `sql-server-[yourname]`.
+Replace `<yourname>` with a short lowercase identifier. Azure SQL logical server and Key Vault names must be globally unique.
 
----
+| Resource | Required name | Notes |
 
-### Phase 3: Deploy Azure Key Vault (`kv-lab03-[yourname]`) & Assign Admin RBAC
+|---|---|---|
 
-Create an RBAC-governed Key Vault and grant your operator account administrative permissions to manage secrets.
+| Lab 02 resource group | `rg-lab02-<yourname>` | Contains `vm-web-01` and the old database VM resources |
 
-1. In the top Azure Portal search bar, search for **`Key vaults`**, select **Key vaults**, and click **+ Create**.
-2. Configure the **Basics** tab:
-   - **Subscription:** Default lab subscription
-   - **Resource group:** `rg-lab03-[yourname]`
-   - **Key vault name:** `kv-lab03-[yourname]`
-   - **Region:** `(US) East US` (match the region used in Phase 2)
-   - **Pricing tier:** `Standard`
-   - **Soft-delete:** Enabled (enforced by Azure)
-   - **Days to retain deleted vaults:** `90`
-   - **Purge protection:** Leave set to **Disable purge protection** (ensures clean deletion during lab teardown)
-3. Configure the **Access configuration** tab:
-   - **Permission model:** Confirm **Azure role-based access control** is selected
-   - **Resource access:** Leave all three checkboxes (`Azure Virtual Machines for deployment`, `Azure Resource Manager for template deployment`, `Azure Disk Encryption for volume encryption`) **unchecked**
-4. Configure the **Networking** tab:
-   - **Enable public access:** Checked, with **All networks** selected and **Private endpoint** empty (ignore the public network portal warning banner; access is enforced by Entra ID RBAC)
-5. Click **Review + create**, verify all parameters, and click **Create**.
-6. **Grant Operator RBAC Access:**
-   - Open `kv-lab03-[yourname]` and select **Access control (IAM)** in the left menu.
-   - Click **+ Add** → **Add role assignment**.
-   - On the **Role** tab, search for and select **`Key Vault Administrator`**, then click **Next**.
-   - On the **Members** tab, select **User, group, or service principal**, click **+ Select members**, select your own Azure user account, and click **Select**.
-   - Click **Review + assign** twice and wait 1–2 minutes for RBAC propagation.
+| Lab 03 resource group | `rg-lab03-<yourname>` | Contains the new PaaS resources |
 
----
+| Web VM | `vm-web-01` | Existing resource from Lab 02 |
 
-### Phase 4: Store the SQL Administrator Password Secret
+| Old database VM | `vm-db-01` | Delete only after confirming the correct associated resources |
 
-Store the SQL Server administrator password inside Key Vault so it is never persisted in application code.
+| SQL logical server | `sql-server-<yourname>` | Lowercase and globally unique |
 
-1. In `kv-lab03-[yourname]`, navigate to **Objects** → **Secrets** in the left menu.
-2. Click **+ Generate/Import** and configure the secret:
-   - **Upload options:** `Manual`
-   - **Name:** `SqlAdminPassword` (alphanumeric and hyphens only)
-   - **Secret value:** Paste the exact `sqladmin` password created in Phase 2
-   - **Content type:** Leave blank
-   - **Set activation date:** Unchecked
-   - **Set expiration date:** Unchecked
-   - **Enabled:** `Yes`
-   - **Tags:** Leave empty
-3. Click **Create**.
-4. **Verification:** Confirm `SqlAdminPassword` appears in the **Secrets** blade with **Status: Enabled**.
+| SQL database | `sqldb-app` | Use this exact name |
 
----
+| Key Vault | `kv-lab03-<yourname>` | Globally unique |
 
-### Phase 5: Enable System-Assigned Managed Identity & Grant Least-Privilege RBAC
+| Key Vault secret | `SqlAdminPassword` | Letters and numbers; no spaces |
 
-Enable a passwordless Entra ID identity on `vm-web-01` and grant it read-only access to Key Vault secrets.
+| Preferred region | `East US` | Use the closest permitted US region if unavailable |
 
-#### Part A: Enable Managed Identity on `vm-web-01`
+## Prerequisites
 
-1. Navigate to **Resource groups** → **`rg-lab02-[yourname]`** → **`vm-web-01`**.
-2. In the left menu under **Security**, select **Identity**.
-3. On the **System assigned** tab, switch **Status** from **Off** to **On**.
-4. Click **Save** and confirm **Yes** in the prompt.
-5. **Verification:** Record the generated **Object (principal) ID** displayed on the **Identity** blade.
+### Azure access
 
-#### Part B: Assign `Key Vault Secrets User` Role on `kv-lab03-[yourname]`
+- Active Azure subscription.
+- Permission to create resource groups, Azure SQL resources, Key Vaults, and role assignments.
+- Permission to modify the identity of `vm-web-01`.
+- Permission to delete `vm-db-01`, its OS disk, and its NIC.
+- Permission to assign yourself **Key Vault Administrator** and assign the VM **Key Vault Secrets User**.
 
-1. Navigate to **Resource groups** → **`rg-lab03-[yourname]`** → **`kv-lab03-[yourname]`**.
-2. Select **Access control (IAM)** → **+ Add** → **Add role assignment**.
-3. On the **Role** tab, search for and select **`Key Vault Secrets User`**, then click **Next**.
-4. On the **Members** tab:
-   - Set **Assign access to** to **Managed identity**.
-   - Click **+ Select members**, set **Managed identity** dropdown to **Virtual machine**, select **`vm-web-01`**, and click **Select**.
-5. Click **Review + assign** twice.
-6. **Verification:** Open the **Role assignments** tab under **Access control (IAM)** on `kv-lab03-[yourname]` and confirm `vm-web-01` (`Virtual Machines`) holds the **`Key Vault Secrets User`** role.
+Recommended built-in roles vary by scope and organizational policy. At minimum, the operator needs resource creation/update permissions plus `Microsoft.Authorization/roleAssignments/write` at the Key Vault scope or a parent scope.
 
----
+### Existing resources
 
-### Phase 6: Validate Database Health with Azure Monitor
+- Lab 02 is complete.
+- `vm-web-01` exists in `rg-lab02-<yourname>`.
+- `vm-web-01` is running.
+- `vm-db-01` exists if you will perform the decommission phase.
 
-Verify database availability and telemetry collection via Azure Monitor Metrics.
 
-1. Search for **`SQL databases`** in the Azure Portal top bar and select **`sqldb-app`** (confirm the page header subtitle reads *SQL database*, not *SQL server*).
-2. Confirm the **Essentials** panel displays **Pricing tier: Basic** (or *Free - General Purpose - Serverless* if the free offer fallback was used).
-3. In the left menu, expand **Monitoring** and select **Metrics**.
-4. Configure the metric chart:
-   - **Metric:** Select **`DTU percentage`** (or **`CPU percentage`** if on the Serverless fallback tier)
-   - **Aggregation:** Select **`Max`**
-5. **Verification:** Confirm the time-series chart renders a baseline metric line without errors, verifying that `sqldb-app` is live and emitting telemetry.
+## Phase 0: Pre-change validation
 
----
+1. Open the [Azure portal](https://portal.azure.com/).
+2. In the top search bar, enter **Resource groups**.
+3. Open `rg-lab02-<yourname>`.
+4. Confirm `vm-web-01` is present.
+5. Open `vm-web-01` and confirm **Status** is **Running**.
+6. If stopped, select **Start** and wait for **Running**.
+7. Return to the resource group and confirm the resources associated with `vm-db-01`.
+8. Record the VM name, OS disk name, NIC name, subscription, region, and resource group.
 
-## 6. Troubleshooting Matrix
+### Acceptance criteria
 
-| Symptom / Failure Mode | Root Cause | Deterministic Resolution |
-| :--- | :--- | :--- |
-| **SQL Server creation fails with name conflict** | `sql-server-[yourname]` is already claimed in the global `*.database.windows.net` DNS namespace. | Append a unique numeric suffix (e.g., `sql-server-jcharles03`) and retry server creation. |
-| **Database deployed as `Free - General Purpose - Serverless` instead of `Basic`** | The promotional Free Offer banner was not dismissed before configuring Compute + storage. | Do **not** alter the tier post-deployment (vCore options can exceed $400/month). Keep the database as-is and use **`CPU percentage`** instead of `DTU percentage` in Phase 6. |
-| **`You are unauthorized to view these contents` on Key Vault Secrets blade** | RBAC-enabled Key Vaults grant zero data-plane access by default, even to the creator. | Navigate to **Access control (IAM)** on `kv-lab03-[yourname]`, assign **`Key Vault Administrator`** to your user account, wait 1–2 minutes, and refresh. |
-| **`vm-web-01` does not appear under Managed Identity members** | System-assigned identity was not saved on `vm-web-01` or Entra ID replication is still in progress. | Return to `vm-web-01` → **Identity**, verify the **Object (principal) ID** is populated, wait 60 seconds, and retry the IAM assignment. |
-| **Azure Monitor Metrics chart displays no data** | Newly provisioned Azure SQL databases require several minutes to emit initial telemetry points. | Wait 5 minutes and refresh the **Metrics** blade. |
-| **Database created with the wrong name (e.g., matching the server name)** | The auto-populated database name field was not cleared; Azure SQL does not support database renaming. | Delete the misnamed database, create a new SQL database selecting the existing `sql-server-[yourname]`, and name it `sqldb-app`. |
+- `vm-web-01` exists and is running.
+- The operator has identified the exact disk and NIC linked to `vm-db-01`.
+- No production data depends on `vm-db-01`.
 
----
+## Phase 1: Decommission the old database VM
 
-## 7. Verification & Validation
+> **Destructive operation:** Do not delete the resource group or `vm-web-01`.
 
-### Control Plane & Resource Verification (Azure CLI)
+1. In the Azure portal, select **Resource groups**.
+2. Open `rg-lab02-<yourname>`.
+3. Locate `vm-db-01`.
+4. Locate its OS disk, typically named similar to `vm-db-01_OsDisk_...`.
+5. Locate its NIC, typically named `vm-db-01-nic` or `vm-db-01VMNic`.
+6. If ownership is unclear, open the disk or NIC and inspect **Overview** before continuing.
+7. Select only:
+- `vm-db-01`
+- the OS disk attached to `vm-db-01`
+- the NIC attached to `vm-db-01`
+1. Select **Delete**.
+2. Review the selected resource list carefully.
+3. Complete the confirmation requested by the portal.
+4. Select **Delete**.
+5. Wait for the notifications pane to report completion.
+6. Refresh the resource group.
 
-Run the following commands from Azure Cloud Shell or an authenticated workstation to deterministically validate the deployed state:
+### Verify
+
+- `vm-db-01`, its OS disk, and its NIC no longer appear.
+- `vm-web-01` and its dependent resources remain.
 
 ```bash
-# Set environment variables matching your deployment
-export YOUR_NAME="<yourname>"
-export RG_LAB02="rg-lab02-${YOUR_NAME}"
-export RG_LAB03="rg-lab03-${YOUR_NAME}"
-export SQL_SERVER="sql-server-${YOUR_NAME}"
-export KV_NAME="kv-lab03-${YOUR_NAME}"
+az resource list \
 
-# 1. Verify vm-db-01 resources are deleted and vm-web-01 is running
-az resource list --resource-group "$RG_LAB02" --output table
-az vm get-instance-view --resource-group "$RG_LAB02" --name "vm-web-01" \
-  --query "{Name:name, PowerState:instanceView.statuses[1].displayStatus, PrincipalId:identity.principalId}" \
-  --output json
 
-# 2. Verify Azure SQL Database SKU, status, and LRS backup configuration
-az sql db show --resource-group "$RG_LAB03" --server "$SQL_SERVER" --name "sqldb-app" \
-  --query "{Name:name, Status:status, Edition:edition, Sku:currentSku.name, Capacity:currentSku.capacity, BackupRedundancy:requestedBackupStorageRedundancy}" \
-  --output json
+--resource-group "$RG_LAB02" \
 
-# 3. Verify Key Vault RBAC enablement, Purge Protection state, and Secret metadata
-az keyvault show --resource-group "$RG_LAB03" --name "$KV_NAME" \
-  --query "{Name:name, VaultUri:properties.vaultUri, EnableRbac:properties.enableRbacAuthorization, PurgeProtection:properties.enablePurgeProtection}" \
-  --output json
 
-az keyvault secret show --vault-name "$KV_NAME" --name "SqlAdminPassword" \
-  --query "{Name:name, Enabled:attributes.enabled, Id:id}" \
-  --output json
+--query "[?contains(name, 'vm-db-01')].[name,type]" \
 
-# 4. Verify RBAC role assignments on Key Vault
-az role assignment list --scope "$(az keyvault show -n "$KV_NAME" -g "$RG_LAB03" --query id -o tsv)" \
-  --query "[].{PrincipalName:principalName, PrincipalType:principalType, Role:roleDefinitionName}" \
-  --output table
+
+--output table
 ```
 
-**Expected Output Summary:**
-- `vm-web-01` reports `PowerState: "VM running"` and a non-null `PrincipalId` UUID; zero `vm-db-01*` resources appear in `rg-lab02-[yourname]`.
-- `sqldb-app` reports `Status: "Online"`, `Edition: "Basic"`, `Sku: "Basic"`, `Capacity: 5`, and `BackupRedundancy: "Local"`.
-- `kv-lab03-[yourname]` reports `EnableRbac: true`, `PurgeProtection: null` (disabled), and `SqlAdminPassword` with `Enabled: true`.
-- Key Vault role assignments list your operator user as `Key Vault Administrator` and `vm-web-01` as `Key Vault Secrets User`.
+Expected result: no rows for the deleted database VM resources.
 
-### Data Plane Verification from `vm-web-01` (IMDS Secret Retrieval)
+## Phase 2: Deploy Azure SQL Database
 
-Execute the following commands over SSH on `vm-web-01` to prove the VM can acquire an Entra ID token via IMDS and retrieve `SqlAdminPassword` without stored credentials (`<TODO: Confirm Linux OS and curl/jq availability on vm-web-01>`):
+### 2.1 Open the correct creation workflow
+
+1. In the portal search bar, enter **SQL databases**.
+2. Select **SQL databases**, not **SQL servers**.
+3. Open the dropdown beside **+ Create**.
+4. Select **SQL database**.
+5. If a free-offer banner is applied and the lab requires Basic DTU, select **Advanced configuration** or **Remove offer** until the banner disappears.
+
+> **Cost control:** Review the displayed estimate before deployment. Portal offers, available tiers, and pricing can vary by subscription and region.
+
+### 2.2 Basics tab
+
+1. **Subscription:** select the intended lab subscription.
+2. **Resource group:** select **Create new**.
+3. Enter `rg-lab03-<yourname>` and select **OK**.
+4. **Database name:** clear any generated value and enter `sqldb-app`.
+5. Under **Server**, select **Create new**.
+6. In the server panel, configure:
+- **Server name:** `sql-server-<yourname>`
+- **Location:** `(US) East US`, or the approved alternative
+- **Authentication method:** **Use SQL authentication**
+- **Server admin login:** `sqladmin`
+- **Password:** enter a strong, unique password
+- **Confirm password:** enter the same value
+1. Select **OK**.
+2. **Want to use SQL elastic pool?** Select **No**.
+3. **Workload environment:** select **Development** if displayed.
+4. Under **Compute + storage**, select **Configure database**.
+5. Choose **DTU-based**.
+6. Select **Basic**.
+7. Review the cost summary.
+8. Select **Apply**.
+9. If **Behavior when free offer limit reached** appears, select **Auto-pause the database until next month**.
+10. Under **Backup storage redundancy**, select **Locally-redundant backup storage (LRS)**.
+
+> **Why:** A DTU is a bundled measure of database compute and I/O capacity. The Basic tier is intentionally small for this lab. Do not treat it as a production sizing recommendation.
+
+### 2.3 Networking tab
+
+1. Select **Networking**.
+2. Set **Connectivity method** to **Public endpoint**.
+3. Set **Allow Azure services and resources to access this server** to **Yes**.
+4. Set **Add current client IP address** to **Yes**.
+5. Leave **Connection policy** at **Default**.
+6. Leave **Minimum TLS version** at **TLS 1.2**.
+
+> **Lab exception:** The public endpoint and **Allow Azure services and resources to access this server** setting reduce setup complexity but are not scoped to `vm-web-01`. Other Azure-hosted resources can reach the SQL public endpoint and attempt authentication. SQL authentication and authorization still apply. Use a private endpoint or narrowly scoped virtual-network and firewall rules in production.
+
+### 2.4 Security tab
+
+1. Select **Security**.
+2. For **Enable Microsoft Defender for SQL**, select **Not now** for this temporary lab.
+3. Leave other security settings at their defaults unless organizational policy requires different values.
+
+### 2.5 Additional settings tab
+
+1. Select **Additional settings**.
+2. Set **Use existing data** to **None**.
+3. Leave **Collation** as `SQL_Latin1_General_CP1_CI_AS`.
+4. Leave **Maintenance window** at the system default.
+
+### 2.6 Review and create
+
+1. Select **Review + create**.
+2. Confirm:
+- Resource group is `rg-lab03-<yourname>`.
+- Database is `sqldb-app`.
+- Server is `sql-server-<yourname>`.
+- Selected tier is **Basic** when that option is available.
+- Region is correct.
+- The estimated cost is acceptable.
+1. Select **Create**.
+2. Wait for deployment to complete.
+3. Select **Go to resource**.
+
+### Verify
+
+The database Overview page must show:
+
+- Database name: `sqldb-app`
+- Correct logical server
+- Status: **Online**
 
 ```bash
-# 1. Request an Entra ID access token for Azure Key Vault from the local IMDS endpoint
-ACCESS_TOKEN=$(curl -s -H "Metadata: true" \
-  "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net" \
-  | jq -r '.access_token')
+az sql db show \
 
-# 2. Retrieve the SqlAdminPassword secret over HTTPS using the Managed Identity token
-curl -s -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-  "https://kv-lab03-<yourname>.vault.azure.net/secrets/SqlAdminPassword?api-version=7.4" \
-  | jq '{id: .id, enabled: .attributes.enabled}'
+
+--resource-group "$RG_LAB03" \
+
+
+--server "$SQL_SERVER" \
+
+
+--name "$SQL_DATABASE" \
+
+
+--query "{name:name,status:status,sku:sku.name,tier:sku.tier,location:location}" \
+
+
+--output table
 ```
 
-**Expected Output:**
-```json
-{
-  "id": "https://kv-lab03-<yourname>.vault.azure.net/secrets/SqlAdminPassword/<version-id>",
-  "enabled": true
-}
-```
+## Phase 3: Deploy Azure Key Vault
 
----
+### 3.1 Basics tab
 
-## 8. Lab vs. Production Delta
+1. In the portal search bar, enter **Key vaults**.
+2. Select **Key vaults**.
+3. Select **+ Create**.
+4. **Subscription:** select the lab subscription.
+5. **Resource group:** select `rg-lab03-<yourname>`.
+6. **Key vault name:** enter `kv-lab03-<yourname>`.
+7. **Region:** select the same region used for the SQL resources where practical.
+8. **Pricing tier:** select **Standard**.
+9. Leave **Soft-delete** enabled.
+10. Leave the displayed retention period unchanged.
+11. Leave **Purge protection** disabled for this disposable lab unless policy requires it.
 
-| Architectural Dimension | Lab 03 Configuration (Cost-Optimized) | Enterprise Production Standard |
-| :--- | :--- | :--- |
-| **Database Compute & HA** | **Basic Tier (5 DTUs)**; single-instance SLA | **General Purpose / Business Critical** with **Zone Redundancy** enabled across Availability Zones |
-| **Backup Redundancy** | **Locally-Redundant Storage (`LRS`)** (single datacenter) | **Zone-Redundant (`ZRS`)** or **Geo-Redundant (`RA-GRS`)** backups for regional disaster recovery |
-| **Network Perimeter** | **Public Endpoints** (`All networks` on Key Vault; `Allow Azure services` + Client IP on SQL) | **Azure Private Endpoints** inside dedicated private subnets, **Private DNS Zones**, and public network access disabled |
-| **Threat Detection & Auditing** | Microsoft Defender for SQL disabled; default portal diagnostics | **Microsoft Defender for SQL** enabled, SQL Auditing, and diagnostic logs streamed to **Log Analytics / Sentinel** |
-| **Secret Lifecycle & Governance** | Static password, no expiration date, **Purge Protection disabled** | Automated secret rotation policies, strict expiration dates, and **Purge Protection enabled** |
-| **Provisioning & State** | Manual Azure Portal GUI execution | Declarative IaC (**Terraform / Bicep**) deployed via CI/CD pipelines with remote state locking |
+> **Warning:** Purge protection is recommended for important production vaults. This lab leaves it disabled so the environment can be fully removed during teardown.
 
----
+### 3.2 Access configuration tab
 
-## 9. Lessons Learned
+1. Select **Access configuration**.
+2. Set **Permission model** to **Azure role-based access control**.
+3. Leave these resource-access options unchecked:
+- Azure Virtual Machines for deployment
+- Azure Resource Manager for template deployment
+- Azure Disk Encryption for volume encryption
 
-1. **Stopping a VM Does Not Eliminate Cloud Spend:** Deallocating `vm-db-01` leaves billable managed OS disks and static public IP addresses active. Retiring an IaaS workload requires explicitly deleting its dependent storage and network sub-resources.
-2. **RBAC Key Vaults Default to Zero Data-Plane Access:** Unlike legacy Vault Access Policies, RBAC-enabled Key Vaults deny secret read/write operations even to the resource creator until an explicit `Key Vault Administrator` role assignment is configured and propagated.
-3. **Portal Defaults Favor High-Availability SKUs Over Cost Caps:** Azure SQL creation workflows default to `Production` (Hyperscale) or promotional `Free Offer` (Serverless vCore) tiers. Dismissing promotional banners and explicitly selecting `Development` → `Basic (DTU)` prevents unintended vCore charges.
-4. **Separation of Duties Between Provisioning and Runtime Identities:** Assigning `Key Vault Administrator` to human operators while scoping `vm-web-01` strictly to `Key Vault Secrets User` enforces least privilege and eliminates credential sprawl across compute hosts.
-5. **Soft-Delete vs. Purge Protection Lifecycle Coupling:** Retaining mandatory Soft-Delete while keeping Purge Protection disabled preserves accidental deletion recovery during active work without blocking deterministic resource group teardown upon lab completion.
+### 3.3 Networking tab
 
----
+1. Select **Networking**.
+2. Enable public access.
+3. Select **Allow access from all networks**.
+4. Do not create a private endpoint for this lab.
 
-## 10. Teardown & Cost Control
+### 3.4 Review and create
 
-Execute cleanup immediately after completing verification to prevent ongoing Azure SQL Database charges.
+1. Select **Review + create**.
+2. Confirm the resource group, name, region, pricing tier, permission model, and network configuration.
+3. Select **Create**.
+4. Wait for deployment to complete.
+5. Select **Go to resource**.
+6. Record the **Vault URI** from Overview.
 
-### Option A: Azure Portal Cleanup
-
-1. Navigate to **Resource groups** → **`rg-lab03-[yourname]`**.
-2. Click **Delete resource group**, enter `rg-lab03-[yourname]` to confirm, and click **Delete**. This removes `sql-server-[yourname]`, `sqldb-app`, and `kv-lab03-[yourname]` in a single operation.
-3. *(Optional)* Delete **`rg-lab02-[yourname]`** only if you are **not** continuing to Lab 04.
-
-### Option B: Azure CLI Deterministic Cleanup
+### Verify
 
 ```bash
-# Delete all Lab 03 PaaS and Key Vault resources asynchronously
-az group delete --name "rg-lab03-<yourname>" --yes --no-wait
+az keyvault show \
 
-# Optional: Purge the soft-deleted Key Vault if you plan to reuse the exact name within 90 days
-az keyvault purge --name "kv-lab03-<yourname>" --location "eastus"
 
-# Optional: Delete Lab 02 resource group ONLY if Lab 04 will not be executed
-# az group delete --name "rg-lab02-<yourname>" --yes --no-wait
+--name "$KEY_VAULT" \
+
+
+--resource-group "$RG_LAB03" \
+
+
+--query "{name:name,location:location,rbac:properties.enableRbacAuthorization,vaultUri:properties.vaultUri,publicAccess:properties.publicNetworkAccess}" \
+
+
+--output table
 ```
+
+Expected: `rbac` is `true`.
+
+## Phase 3A: Grant the operator Key Vault data-plane access
+
+With Azure RBAC enabled, creating the vault does not automatically grant the creator permission to manage secret values.
+
+1. In `kv-lab03-<yourname>`, select **Access control (IAM)**.
+2. Select **+ Add** > **Add role assignment**.
+3. On **Role**, search for **Key Vault Administrator**.
+4. Select **Key Vault Administrator** and select **Next**.
+5. On **Members**, set **Assign access to** to **User, group, or service principal**.
+6. Select **+ Select members**.
+7. Search for your Azure account.
+8. Select the correct account and choose **Select**.
+9. Select **Review + assign**.
+10. Select **Review + assign** again.
+11. Wait for the assignment to propagate.
+12. Open **Objects** > **Secrets**.
+13. Refresh until the authorization warning no longer appears.
+
+## Phase 4: Store the SQL password as a secret
+
+1. In the Key Vault menu, select **Objects** > **Secrets**.
+2. Select **+ Generate/Import**.
+3. Configure:
+- **Upload options:** Manual
+- **Name:** `SqlAdminPassword`
+- **Secret value:** the SQL administrator password created in Phase 2
+- **Content type:** blank
+- **Activation date:** unset
+- **Expiration date:** unset for the lab
+- **Enabled:** Yes
+- **Tags:** optional
+1. Select **Create**.
+2. Select `SqlAdminPassword`.
+3. Select the current version and confirm the version is enabled.
+
+> **Secret handling:** Do not reveal the value in screenshots, shell output, logs, pull requests, or documentation.
+
+### Verify without exposing the value
+
+```bash
+az keyvault secret show \
+
+
+--vault-name "$KEY_VAULT" \
+
+
+--name "$SECRET_NAME" \
+
+
+--query "{id:id,enabled:attributes.enabled,created:attributes.created}" \
+
+
+--output table
+```
+
+Expected: the secret exists and `enabled` is `true`. Do not query or print the `value` field.
+
+## Phase 5: Enable managed identity and grant secret-read access
+
+### Part A: Enable the VM's system-assigned managed identity
+
+1. Open **Resource groups** > `rg-lab02-<yourname>`.
+2. Select `vm-web-01`.
+3. In the VM menu, select **Identity** under **Security**. Use the menu search box if necessary.
+4. Stay on **System assigned**.
+5. Change **Status** from **Off** to **On**.
+6. Select **Save**.
+7. In the confirmation dialog, select **Yes**.
+8. Wait for the **Object (principal) ID** to appear.
+9. Record the principal ID for validation.
+
+#### Read-only identity verification
+
+```bash
+az vm identity show \
+
+
+--resource-group "$RG_LAB02" \
+
+
+--name "$WEB_VM" \
+
+
+--query "{type:type,principalId:principalId}" \
+
+
+--output table
+```
+
+#### CLI alternative to the portal identity procedure
+
+Use this mutation command instead of the portal steps, not in addition to them:
+
+```bash
+WEB_VM_PRINCIPAL_ID=$(az vm identity assign \
+
+
+--resource-group "$RG_LAB02" \
+
+
+--name "$WEB_VM" \
+
+
+--query principalId \
+
+
+--output tsv)
+
+
+  
+
+printf 'VM principal ID: %s\n' "$WEB_VM_PRINCIPAL_ID"
+```
+
+### Part B: Assign Key Vault Secrets User
+
+1. Open `kv-lab03-<yourname>`.
+2. Select **Access control (IAM)**.
+3. Select **+ Add** > **Add role assignment**.
+4. Search for and select **Key Vault Secrets User**.
+5. Select **Next**.
+6. Set **Assign access to** to **Managed identity**.
+7. Select **+ Select members**.
+8. Select the lab subscription.
+9. For **Managed identity**, select **Virtual machine**.
+10. Select `vm-web-01`.
+11. Choose **Select**.
+12. Select **Next**.
+13. Confirm:
+- Role: **Key Vault Secrets User**
+- Scope contains `kv-lab03-<yourname>`
+- Member name: `vm-web-01`
+- Member type: Virtual machine
+1. Select **Review + assign**.
+2. Select **Review + assign** again.
+3. Wait for propagation.
+4. On **Access control (IAM)**, select **Role assignments**.
+5. Confirm `vm-web-01` has **Key Vault Secrets User**.
+
+Optional CLI equivalent:
+
+```bash
+KEY_VAULT_ID=$(az keyvault show \
+
+
+--name "$KEY_VAULT" \
+
+
+--resource-group "$RG_LAB03" \
+
+
+--query id \
+
+
+--output tsv)
+
+
+  
+
+WEB_VM_PRINCIPAL_ID=$(az vm identity show \
+
+
+--resource-group "$RG_LAB02" \
+
+
+--name "$WEB_VM" \
+
+
+--query principalId \
+
+
+--output tsv)
+
+
+  
+
+az role assignment create \
+
+
+--assignee-object-id "$WEB_VM_PRINCIPAL_ID" \
+
+
+--assignee-principal-type ServicePrincipal \
+
+
+--role "Key Vault Secrets User" \
+
+
+--scope "$KEY_VAULT_ID"
+```
+
+### Verify the role assignment
+
+```bash
+az role assignment list \
+
+
+--assignee "$WEB_VM_PRINCIPAL_ID" \
+
+
+--scope "$KEY_VAULT_ID" \
+
+
+--query "[?roleDefinitionName=='Key Vault Secrets User'].{role:roleDefinitionName,scope:scope,principalId:principalId}" \
+
+
+--output table
+```
+
+## Phase 6: Validate database observability
+
+1. In the portal search bar, enter **SQL databases**.
+2. Select **SQL databases**.
+3. Select `sqldb-app`.
+4. Confirm the page subtitle identifies the resource as a **SQL database**, not a SQL server.
+5. In **Overview**, inspect the pricing tier.
+6. Expand **Monitoring** and select **Metrics**.
+7. For a Basic DTU database:
+- **Metric:** DTU percentage
+- **Aggregation:** Max
+1. For a General Purpose serverless database:
+- **Metric:** CPU percentage
+- **Aggregation:** Max
+1. Select an appropriate time range that includes the deployment.
+2. Confirm the chart renders without an error.
+3. If no data is visible immediately, wait several minutes and refresh.
+
+### Acceptance criteria
+
+- `sqldb-app` is Online.
+- The Metrics page renders a line or valid data points without an error.
+- The metric matches the deployed purchasing model.
+
+## Phase 7: Control-plane and identity smoke tests
+
+> These checks validate Azure resource state, managed identity, RBAC, and secret retrieval. They do not prove application-to-database connectivity. A true end-to-end test would also validate DNS resolution, TCP 1433 reachability, SQL authentication, connection to `sqldb-app`, and a simple query such as `SELECT 1`.
+
+### Test 1: Resource inventory
+
+```bash
+az resource list \
+
+
+--resource-group "$RG_LAB03" \
+
+
+--query "[].{name:name,type:type,location:location}" \
+
+
+--output table
+```
+
+Expected inventory includes the SQL logical server, `sqldb-app`, and `kv-lab03-<yourname>`.
+
+### Test 2: Database state
+
+```bash
+az sql db show \
+
+
+--resource-group "$RG_LAB03" \
+
+
+--server "$SQL_SERVER" \
+
+
+--name "$SQL_DATABASE" \
+
+
+--query "{status:status,name:name,server:managedBy}" \
+
+
+--output json
+```
+
+Expected: `status` is `Online`.
+
+### Test 3: Managed identity
+
+```bash
+az vm identity show \
+
+
+--resource-group "$RG_LAB02" \
+
+
+--name "$WEB_VM" \
+
+
+--query "{type:type,principalId:principalId}" \
+
+
+--output json
+```
+
+Expected: identity type includes `SystemAssigned` and `principalId` is non-empty.
+
+### Test 4: Secret metadata
+
+```bash
+az keyvault secret show \
+
+
+--vault-name "$KEY_VAULT" \
+
+
+--name "$SECRET_NAME" \
+
+
+--query "{enabled:attributes.enabled,id:id}" \
+
+
+--output json
+```
+
+Expected: `enabled` is `true`; the response must not be used to print the secret value.
+
+### Test 5: RBAC assignment
+
+```bash
+az role assignment list \
+
+
+--assignee "$WEB_VM_PRINCIPAL_ID" \
+
+
+--scope "$KEY_VAULT_ID" \
+
+
+--query "[?roleDefinitionName=='Key Vault Secrets User'].roleDefinitionName" \
+
+
+--output tsv
+```
+
+Expected output:
+
+```other
+Key Vault Secrets User
+```
+
+### Optional runtime secret retrieval test
+
+Run this only from `vm-web-01`, after signing in through the VM identity, and do not print the secret value. The VM identity can have Key Vault data-plane access without permission to enumerate Azure subscriptions; `--allow-no-subscriptions` permits sign-in in that configuration:
+
+```bash
+az login --identity --allow-no-subscriptions 1>/dev/null
+
+
+  
+
+SECRET_ID=$(az keyvault secret show \
+
+
+--vault-name "$KEY_VAULT" \
+
+
+--name "$SECRET_NAME" \
+
+
+--query id \
+
+
+--output tsv)
+
+
+  
+
+if [ -n "$SECRET_ID" ]; then
+
+
+echo "PASS: VM identity can retrieve the Key Vault secret without printing its value."
+
+
+else
+
+
+echo "FAIL: The Key Vault secret could not be retrieved."
+
+
+exit 1
+
+
+fi
+```
+
+> **Security note:** `az keyvault secret show` performs a data-plane secret retrieval even though the `--query id` filter prints only the secret identifier. Application integration must hold the returned value only in memory and must not log it.
+
+---
+
+## Rollback and recovery
+
+## If SQL deployment fails before `vm-db-01` is deleted
+
+1. Stop the change.
+2. Preserve `vm-db-01`.
+3. Review the deployment error under the resource group's **Deployments** page.
+4. Correct naming, permissions, quota, region, or tier selection.
+5. Retry deployment.
+
+## If `vm-db-01` was deleted too early
+
+Deleting the VM and associated disk is not an application rollback. Recovery depends on available backups, snapshots, exported data, or soft-delete capabilities configured before deletion.
+
+1. Stop further cleanup.
+2. Check whether a disk snapshot, backup recovery point, SQL backup, export, or retained disk exists.
+3. Restore the source system from the available recovery artifact.
+4. Revalidate application connectivity before resuming the migration.
+
+> **Control improvement:** Production migrations require a tested backup, restore procedure, data-migration plan, cutover window, and explicit go/no-go approval before decommissioning.
+
+## Revoke VM access to Key Vault
+
+```bash
+ROLE_ASSIGNMENT_ID=$(az role assignment list \
+
+
+--assignee "$WEB_VM_PRINCIPAL_ID" \
+
+
+--scope "$KEY_VAULT_ID" \
+
+
+--role "Key Vault Secrets User" \
+
+
+--query "[0].id" \
+
+
+--output tsv)
+
+
+  
+
+if [ -n "$ROLE_ASSIGNMENT_ID" ]; then
+
+
+az role assignment delete --ids "$ROLE_ASSIGNMENT_ID"
+
+
+fi
+```
+
+## Disable the VM managed identity
+
+Only perform this if no other workload on the VM depends on the identity:
+
+```bash
+az vm identity remove \
+
+
+--resource-group "$RG_LAB02" \
+
+
+--name "$WEB_VM"
+```
+
+## Delete only the Lab 03 resources
+
+```bash
+az group delete \
+
+
+--name "$RG_LAB03" \
+
+
+--yes \
+
+
+--no-wait
+```
+
+This removes resources in `rg-lab03-<yourname>`. It does not remove `vm-web-01` from the Lab 02 resource group.
+
+---
+
+## Troubleshooting matrix
+
+| Symptom | Likely root cause | Resolution |
+
+|---|---|---|
+
+| SQL deployment reports the server name is unavailable | Logical server DNS name is already in use | Choose a more unique lowercase suffix and retry |
+
+| Database is on a serverless free tier | Free offer remained applied or a different offer was selected | Continue with the deployed tier for the lab or redeploy after verifying the intended purchasing model; always review the cost estimate |
+
+| DTU metric is unavailable | Database uses a vCore/serverless tier instead of DTU | Use CPU percentage for the monitoring exercise |
+
+| `vm-web-01` is absent from managed identities | Identity is not enabled, was not saved, or has not propagated | Return to VM **Identity**, confirm **System assigned: On**, save, wait, and retry |
+
+| Key Vault shows an RBAC authorization error for the operator | Operator lacks data-plane access | Assign **Key Vault Administrator** at the vault scope and wait for propagation |
+
+| VM receives `Forbidden` from Key Vault | Role assignment is missing, assigned to the wrong principal, or still propagating | Confirm the VM principal ID and **Key Vault Secrets User** assignment at the vault scope |
+
+| Secret is listed but cannot be used | Secret version is disabled or the application references the wrong name | Enable the current version and use exact name `SqlAdminPassword` |
+
+| Metrics page has no data | Resource is new or the selected time range excludes deployment | Wait, refresh, and adjust the time range |
+
+| Database name is wrong | Generated value was not cleared during creation | Delete and recreate the lab database with exact name `sqldb-app`; Azure database renaming is not part of this SOP |
+
+| Client cannot connect to SQL | Client IP changed, firewall rule is absent, or hostname/login is wrong | Update the server firewall rule and verify server FQDN, login, database, and TLS settings |
+
+| Key Vault name or SQL server name fails validation | Name is not globally unique or violates naming rules | Add a unique lowercase suffix while retaining the naming intent |
+
+| Resource group deletion leaves a recoverable Key Vault name | Soft-deleted vault remains retained | Recover or purge the vault only when authorized; never purge a production vault casually |
+
+---
+
+## Lab completion checklist
+
+- [ ] `vm-db-01`, its OS disk, and its NIC are removed from `rg-lab02-<yourname>`.
+- [ ] `vm-web-01` remains present and running.
+- [ ] `rg-lab03-<yourname>` exists.
+- [ ] SQL logical server `sql-server-<yourname>` exists.
+- [ ] Database `sqldb-app` is Online.
+- [ ] The database tier and cost were reviewed.
+- [ ] Key Vault `kv-lab03-<yourname>` exists with Azure RBAC enabled.
+- [ ] `SqlAdminPassword` exists and its current version is enabled.
+- [ ] System-assigned managed identity is enabled on `vm-web-01`.
+- [ ] `vm-web-01` has **Key Vault Secrets User** at the Key Vault scope.
+- [ ] The operator has the required Key Vault data-plane role.
+- [ ] Azure Monitor metrics render successfully.
+- [ ] No password appears in the repository, terminal output, screenshots, or logs.
+
+---
+
+## Decommissioning and cost cleanup
+
+### Delete Lab 03
+
+> **Key Vault soft-delete warning:** Deleting the resource group can leave the Key Vault in a soft-deleted state. Reusing the same vault name may require recovery or an authorized purge. Never purge a production vault casually.
+
+1. In the portal, open **Resource groups**.
+2. Select `rg-lab03-<yourname>`.
+3. Select **Delete resource group**.
+4. Enter the resource group name when prompted.
+5. Confirm deletion.
+6. Monitor notifications until the delete request is accepted.
+7. Refresh **Resource groups** and confirm the group no longer appears.
+
+### Optional: Delete Lab 02
+
+Delete `rg-lab02-<yourname>` only after confirming no later lab depends on `vm-web-01`.
+
+> **Do not delete Lab 02 resources if they are prerequisites for Lab 04.**
+
+### Post-cleanup validation
+
+```bash
+az group exists --name "$RG_LAB03"
+```
+
+Expected output after deletion completes:
+
+```other
+false
+```
+
+---
+
+## Key lessons learned
+
+1. **PaaS changes the operational responsibility boundary.** Azure manages the database platform, while the customer still owns database design, identity, network exposure, monitoring, and data protection decisions.
+2. **Logical server and database names are different.** The server hosts policies and connectivity; `sqldb-app` is the database.
+3. **DNS-backed resource names require uniqueness.** Key Vault and SQL logical server names may need an additional unique suffix.
+4. **RBAC has separate control-plane and data-plane implications.** Creating a vault does not guarantee permission to read or create secrets.
+5. **Managed identity removes stored workload credentials.** The VM authenticates as an Azure resource identity rather than with an embedded client secret.
+6. **Secret retrieval is not secret lifecycle management.** Production requires rotation, expiration, version handling, and safe application refresh behavior.
+7. **Network reachability is not authorization.** Public access does not bypass Microsoft Entra authentication and RBAC, but it does increase exposure and should be minimized.
+8. **Portal offers affect available purchasing models.** Always verify the deployed SKU and displayed cost instead of assuming the wizard selected the intended tier.
+9. **Resource deletion order matters.** Verify migration and recovery before removing source systems.
+10. **Observability starts at deployment.** A resource is not operationally complete until health metrics, logs, alerts, and ownership are defined.
+
+---
+
+## Production readiness and what I would do differently
+
+| Lab implementation | Production implementation |
+
+|---|---|
+
+| SQL authentication with a stored admin password | Prefer Microsoft Entra authentication and workload identities where application and database support permit it |
+
+| Public SQL endpoint | Private endpoint, private DNS, explicit subnet design, and public network access disabled |
+
+| Key Vault accessible from all networks | Private endpoint or tightly restricted firewall/network perimeter |
+
+| One broad operator role | Privileged Identity Management, just-in-time activation, break-glass controls, and separation of duties |
+
+| Secret without expiration | Rotation policy, expiration, version rollover, monitoring, and tested application refresh |
+
+| Basic lab database tier | Capacity testing, service-level objectives, zone/region strategy, failover design, and documented RTO/RPO |
+
+| LRS backup option | Backup redundancy selected from business continuity and compliance requirements |
+
+| Defender for SQL omitted | Evaluate and enable applicable threat protection and vulnerability assessment |
+
+| Manual portal deployment | Terraform or Bicep modules with pull-request review, linting, plan validation, and policy checks |
+
+| Manual role assignment | Declarative least-privilege RBAC with stable scopes and managed identities |
+
+| Visual metric check | Azure Monitor alerts, Log Analytics, diagnostic settings, dashboards, runbooks, and on-call ownership |
+
+| Destructive manual teardown | Environment lifecycle automation with protection for persistent data and explicit approvals |
+
+## Recommended Infrastructure as Code structure
+
+```other
+infra/
+
+
+|-- environments/
+
+
+| |-- dev/
+
+
+| |-- test/
+
+
+| `-- prod/
+
+
+|-- modules/
+
+
+| |-- sql-database/
+
+
+| |-- key-vault/
+
+
+| |-- managed-identity/
+
+
+| |-- private-endpoint/
+
+
+| `-- monitoring/
+
+
+`-- pipelines/
+
+
+|-- validate.yml
+
+
+|-- plan.yml
+
+
+`-- apply.yml
+```
+
+## Recommended CI/CD controls
+
+1. Format and lint Terraform/Bicep.
+2. Scan for hardcoded secrets.
+3. Validate templates and provider versions.
+4. Run policy-as-code checks.
+5. Produce a reviewed deployment plan.
+6. Require approval for production apply.
+7. Use OIDC/workload federation instead of stored pipeline credentials.
+8. Run post-deployment smoke tests.
+9. Publish deployment evidence and rollback instructions.
+
+## Recommended observability baseline
+
+- Diagnostic settings for Key Vault and Azure SQL.
+- Central Log Analytics workspace.
+- Alerts for authentication failures, throttling, high DTU/CPU usage, storage pressure, failed connections, and availability events.
+- Activity Log alerts for role assignments, firewall changes, Key Vault networking changes, and resource deletion.
+- Dashboards with service-level indicators and owner/runbook links.
+
+---
+
+## Reference documentation
+
+- [Create and manage Azure SQL servers and single databases](https://learn.microsoft.com/en-us/azure/azure-sql/database/single-database-manage?view=azuresql)
+- [Azure SQL Database DTU-based purchasing model](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tiers-dtu?view=azuresql)
+- [Azure Key Vault RBAC guide](https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide)
+- [Authenticate to Azure Key Vault](https://learn.microsoft.com/en-us/azure/key-vault/general/authentication)
+- [Configure Azure Key Vault network security](https://learn.microsoft.com/en-us/azure/key-vault/general/network-security)
+- [Integrate Key Vault with Azure Private Link](https://learn.microsoft.com/en-us/azure/key-vault/general/private-link-service)
+- [Use Azure Key Vault with a virtual machine](https://learn.microsoft.com/en-us/azure/key-vault/general/tutorial-net-virtual-machine)
+
+---
+
