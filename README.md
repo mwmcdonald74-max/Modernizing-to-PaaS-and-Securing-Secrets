@@ -3,22 +3,11 @@
 
 ![Control Plane and Data Plane Traffic Paths](image.jpeg)
 
-## Architecture and traffic flow
-
-> **Target runtime flow:** The sequence below describes the intended application architecture. This SOP configures and validates identity, RBAC, secret availability, and database resource health. It does not modify the web application, build a connection string, or establish an application-to-database session.
-
-1. `vm-web-01` authenticates to Microsoft Entra ID through its system-assigned managed identity.
-2. The VM requests `SqlAdminPassword` from `kv-lab03-<yourname>`.
-3. Key Vault checks the VM identity's **Key Vault Secrets User** role assignment.
-4. Key Vault returns the current secret value over TLS.
-5. The workload uses the SQL login, retrieved password, logical server name, and database name to connect to `sqldb-app`.
-6. The target design keeps the password out of the application source and the repository. Secure in-memory handling by the application is a production implementation requirement and is not configured by this SOP.
-
 ## Objective
 
 Migrate a self-managed database VM to Azure SQL Database, secure the SQL administrator password in Azure Key Vault, and authorize a web VM through a system-assigned managed identity.
 
-By the end of this SOP, you will have:
+By the end of this lab, you will have:
 
 - Removed `vm-db-01`, its OS disk, and its network interface.
 - Preserved `vm-web-01` and enabled its system-assigned managed identity.
@@ -28,6 +17,41 @@ By the end of this SOP, you will have:
 - Assigned the VM identity the **Key Vault Secrets User** role.
 - Confirmed database health through Azure Monitor metrics.
 - Documented safe rollback and teardown paths.
+
+## Architecture and traffic flow
+
+> **Target runtime flow:** The sequence below describes the intended application architecture. This project configures and validates identity, RBAC, secret availability, and database resource health. It does not modify the web application, build a connection string, or establish an application-to-database session.
+
+1. `vm-web-01` authenticates to Microsoft Entra ID through its system-assigned managed identity.
+2. The VM requests `SqlAdminPassword` from `kv-lab03-<yourname>`.
+3. Key Vault checks the VM identity's **Key Vault Secrets User** role assignment.
+4. Key Vault returns the current secret value over TLS.
+5. The workload uses the SQL login, retrieved password, logical server name, and database name to connect to `sqldb-app`.
+6. The target design keeps the password out of the application source and the repository. Secure in-memory handling by the application is a production implementation requirement and is not configured by this SOP.
+
+## Architectural Decision Record
+
+- **Decision:** Use a managed database service. **Choice:** Azure SQL Database. **Why:** Removes database and OS maintenance from the lab. **Trade-off:** Provides less host-level control than SQL Server on a VM.
+
+- **Decision:** Select a cost-effective database tier. **Choice:** Basic DTU tier. **Why:** Suitable for a low-traffic lab workload. **Trade-off:** Limited performance and resilience.
+
+- **Decision:** Centralize secret management. **Choice:** Azure Key Vault Standard. **Why:** Keeps secrets out of application code. **Trade-off:** Adds an external dependency and RBAC propagation delays.
+
+- **Decision:** Use a managed workload identity. **Choice:** System-assigned managed identity. **Why:** Azure manages the credential lifecycle automatically. **Trade-off:** The identity cannot be shared across resources.
+
+- **Decision:** Implement centralized authorization. **Choice:** Azure RBAC. **Why:** Provides auditable and centralized access control. **Trade-off:** Role assignment changes may take time to propagate.
+
+- **Decision:** Restrict VM access to secrets only. **Choice:** Key Vault Secrets User role. **Why:** Allows reading secret values without management permissions. **Trade-off:** The application must still handle secrets securely.
+
+- **Decision:** Enable secret administration for the operator. **Choice:** Key Vault Administrator role. **Why:** Allows secret creation and inspection. **Trade-off:** Grants broader permissions than typically required in production.
+
+- **Decision:** Simplify Key Vault connectivity. **Choice:** Public access from all networks. **Why:** Reduces lab networking complexity. **Trade-off:** Increases network exposure.
+
+- **Decision:** Simplify SQL connectivity. **Choice:** Public SQL endpoint. **Why:** Enables straightforward access from the VM and workstation. **Trade-off:** Production environments should use private connectivity.
+
+- **Decision:** Minimize backup complexity. **Choice:** Locally redundant storage (LRS). **Why:** Provides a simple backup option for the lab. **Trade-off:** No zone or regional resilience.
+
+- **Decision:** Exclude advanced SQL security features from the lab. **Choice:** Defender for SQL not enabled. **Why:** Avoids additional costs in a temporary environment. **Trade-off:** Removes threat detection and vulnerability management capabilities.
 
 ## Scope
 
@@ -48,34 +72,6 @@ By the end of this SOP, you will have:
 - Building a CI/CD pipeline or deploying Terraform/Bicep.
 
 > **Important:** In a real migration, back up and inventory the source, deploy and validate the target, migrate and validate the data, complete an approved cutover, and decommission the source last. This course lab deletes `vm-db-01` first as a simulation and therefore does not provide a guaranteed rollback after the source disk is deleted.
-
-## Architectural decision record
-
-| Decision | Choice | Why | Trade-off |
-
-|---|---|---|---|
-
-| Database hosting | Azure SQL Database | Removes OS patching, database engine installation, and VM lifecycle management from the lab | Less host-level control than SQL Server on a VM |
-
-| Purchasing model | Basic DTU tier when available | Small fixed allocation suitable for a low-traffic lab | Not sized for production throughput or resilience requirements |
-
-| Secret storage | Azure Key Vault Standard | Centralizes the password and separates it from application code | Adds an external dependency and RBAC propagation delay |
-
-| Workload identity | System-assigned managed identity | Azure manages the identity credential; deleting the VM removes the identity | Identity cannot be shared with another resource |
-
-| Data-plane authorization | Azure RBAC | Central permission model with auditable role assignments | Changes may take several minutes to propagate |
-
-| VM role | Key Vault Secrets User | Grants secret-value read access without secret-management rights | The application still needs secure runtime handling of the returned value |
-
-| Operator role | Key Vault Administrator | Allows the lab operator to create and inspect secret metadata | Too broad for routine production operations; use narrower operational roles there |
-
-| Key Vault networking | Public access from all networks for the lab | Minimizes lab networking dependencies | Expands network reachability; authorization still applies, but production should restrict the network path |
-
-| SQL networking | Public endpoint for the lab | Enables simple access from the VM and operator workstation | Production should use private connectivity and narrowly scoped firewall rules |
-
-| Backup redundancy | LRS | Lowest-complexity lab option | Does not provide zone or regional backup resilience |
-
-| Defender for SQL | Not enabled in the lab | Avoids adding a paid security plan to a temporary sandbox | Removes threat detection and vulnerability-management features expected in production |
 
 ## Security boundaries and blast radius
 
