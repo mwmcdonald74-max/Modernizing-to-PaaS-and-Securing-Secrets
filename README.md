@@ -1,7 +1,7 @@
 
 ---
 
-![DB-VM to Database As A Service PaaS](Lab03_Image_v4.png)
+![DB-VM to Database As A Service PaaS](image.jpeg)
 
 ## Objective
 
