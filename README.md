@@ -1,7 +1,7 @@
 
 ---
 
-![Control Plane and Data Plane Traffic Paths](image.jpeg)
+![DB-VM to Database As A Service PaaS](image.jpeg)
 
 ## Objective
 
