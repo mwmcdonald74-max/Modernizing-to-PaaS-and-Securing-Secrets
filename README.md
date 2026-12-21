@@ -53,23 +53,6 @@ By the end of this lab, you will have:
 
 - **Decision:** Exclude advanced SQL security features from the lab. **Choice:** Defender for SQL not enabled. **Why:** Avoids additional costs in a temporary environment. **Trade-off:** Removes threat detection and vulnerability management capabilities.
 
-## Scope
-
-### In scope
-
-- Azure portal deployment and configuration.
-- Decommissioning the Lab 02 database VM.
-- Azure SQL Database, logical SQL server, Azure Key Vault, managed identity, RBAC, and Azure Monitor.
-- Validation, troubleshooting, rollback, and cleanup.
-
-### Out of scope
-
-- Migrating production data or schemas.
-- Updating application source code to consume the secret.
-- Establishing and validating an application-to-database SQL session.
-- Configuring a production private endpoint or private DNS zone.
-- Entra-only database authentication.
-- Building a CI/CD pipeline or deploying Terraform/Bicep.
 
 > **Important:** In a real migration, back up and inventory the source, deploy and validate the target, migrate and validate the data, complete an approved cutover, and decommission the source last. This course lab deletes `vm-db-01` first as a simulation and therefore does not provide a guaranteed rollback after the source disk is deleted.
 
