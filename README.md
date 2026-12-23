@@ -29,31 +29,6 @@ By the end of this lab, you will have:
 5. The workload uses the SQL login, retrieved password, logical server name, and database name to connect to `sqldb-app`.
 6. The target design keeps the password out of the application source and the repository. Secure in-memory handling by the application is a production implementation requirement and is not configured by this SOP.
 
-## Architectural Decision Record
-
-- **Decision:** Use a managed database service. **Choice:** Azure SQL Database. **Why:** Removes database and OS maintenance from the lab. **Trade-off:** Provides less host-level control than SQL Server on a VM.
-
-- **Decision:** Select a cost-effective database tier. **Choice:** Basic DTU tier. **Why:** Suitable for a low-traffic lab workload. **Trade-off:** Limited performance and resilience.
-
-- **Decision:** Centralize secret management. **Choice:** Azure Key Vault Standard. **Why:** Keeps secrets out of application code. **Trade-off:** Adds an external dependency and RBAC propagation delays.
-
-- **Decision:** Use a managed workload identity. **Choice:** System-assigned managed identity. **Why:** Azure manages the credential lifecycle automatically. **Trade-off:** The identity cannot be shared across resources.
-
-- **Decision:** Implement centralized authorization. **Choice:** Azure RBAC. **Why:** Provides auditable and centralized access control. **Trade-off:** Role assignment changes may take time to propagate.
-
-- **Decision:** Restrict VM access to secrets only. **Choice:** Key Vault Secrets User role. **Why:** Allows reading secret values without management permissions. **Trade-off:** The application must still handle secrets securely.
-
-- **Decision:** Enable secret administration for the operator. **Choice:** Key Vault Administrator role. **Why:** Allows secret creation and inspection. **Trade-off:** Grants broader permissions than typically required in production.
-
-- **Decision:** Simplify Key Vault connectivity. **Choice:** Public access from all networks. **Why:** Reduces lab networking complexity. **Trade-off:** Increases network exposure.
-
-- **Decision:** Simplify SQL connectivity. **Choice:** Public SQL endpoint. **Why:** Enables straightforward access from the VM and workstation. **Trade-off:** Production environments should use private connectivity.
-
-- **Decision:** Minimize backup complexity. **Choice:** Locally redundant storage (LRS). **Why:** Provides a simple backup option for the lab. **Trade-off:** No zone or regional resilience.
-
-- **Decision:** Exclude advanced SQL security features from the lab. **Choice:** Defender for SQL not enabled. **Why:** Avoids additional costs in a temporary environment. **Trade-off:** Removes threat detection and vulnerability management capabilities.
-
-
 > **Important:** In a real migration, back up and inventory the source, deploy and validate the target, migrate and validate the data, complete an approved cutover, and decommission the source last. This course lab deletes `vm-db-01` first as a simulation and therefore does not provide a guaranteed rollback after the source disk is deleted.
 
 ## Security boundaries and blast radius
