@@ -964,28 +964,6 @@ infra/
 `-- apply.yml
 ```
 
-## Recommended CI/CD controls
-
-1. Format and lint Terraform/Bicep.
-2. Scan for hardcoded secrets.
-3. Validate templates and provider versions.
-4. Run policy-as-code checks.
-5. Produce a reviewed deployment plan.
-6. Require approval for production apply.
-7. Use OIDC/workload federation instead of stored pipeline credentials.
-8. Run post-deployment smoke tests.
-9. Publish deployment evidence and rollback instructions.
-
-## Recommended observability baseline
-
-- Diagnostic settings for Key Vault and Azure SQL.
-- Central Log Analytics workspace.
-- Alerts for authentication failures, throttling, high DTU/CPU usage, storage pressure, failed connections, and availability events.
-- Activity Log alerts for role assignments, firewall changes, Key Vault networking changes, and resource deletion.
-- Dashboards with service-level indicators and owner/runbook links.
-
----
-
 ## Reference documentation
 
 - [Create and manage Azure SQL servers and single databases](https://learn.microsoft.com/en-us/azure/azure-sql/database/single-database-manage?view=azuresql)
