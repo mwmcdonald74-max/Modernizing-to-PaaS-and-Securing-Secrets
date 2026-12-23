@@ -916,53 +916,6 @@ false
 
 | Destructive manual teardown | Environment lifecycle automation with protection for persistent data and explicit approvals |
 
-## Recommended Infrastructure as Code structure
-
-```other
-infra/
-
-
-|-- environments/
-
-
-| |-- dev/
-
-
-| |-- test/
-
-
-| `-- prod/
-
-
-|-- modules/
-
-
-| |-- sql-database/
-
-
-| |-- key-vault/
-
-
-| |-- managed-identity/
-
-
-| |-- private-endpoint/
-
-
-| `-- monitoring/
-
-
-`-- pipelines/
-
-
-|-- validate.yml
-
-
-|-- plan.yml
-
-
-`-- apply.yml
-```
 
 ## Reference documentation
 
