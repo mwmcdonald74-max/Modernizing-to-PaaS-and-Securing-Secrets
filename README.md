@@ -3,6 +3,10 @@
 
 ![DB-VM to Database As A Service PaaS](image.jpeg)
 
+## Video of Lab03
+
+https://www.loom.com/share/d60ad6c0200a472386abe9102e07381d
+
 ## Objective
 
 Migrate a self-managed database VM to Azure SQL Database, secure the SQL administrator password in Azure Key Vault, and authorize a web VM through a system-assigned managed identity.
